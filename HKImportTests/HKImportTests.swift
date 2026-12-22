@@ -326,4 +326,88 @@ struct HKImportTests {
         let value = (importer.allSamples[0] as! HKCategorySample).value
         #expect(value == HKCategoryValueSleepAnalysis.awake.rawValue)
     }
+
+    @Test func record_with_numeric_string_metadata_values() async throws {
+        let xmlString = """
+<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+ <Record type="HKCategoryTypeIdentifierMindfulSession" sourceName="Testing" creationDate="2026-08-01 12:02:10 +0100" startDate="2026-08-01 11:59:35 +0100" endDate="2026-08-01 12:02:09 +0100" value="HKCategoryValueNotApplicable">
+  <MetadataEntry key="HKMetadataKeyAppleFitnessPlusSession" value="1"/>
+  <MetadataEntry key="HKMetadataKeyAppleFitnessPlusCatalogIdentifier" value="6778546961"/>
+  <MetadataEntry key="HKDeviceSerialNumber" value="1234567890"/>
+  <MetadataEntry key="HKExternalUUID" value="987654"/>
+ </Record>
+</HealthData>
+"""
+        let importer = Importer()
+        importer.authorizedTypes = [HKCategoryType.categoryType(forIdentifier: .mindfulSession)!: true]
+
+        let parser = XMLParser(data: xmlString.data(using: .utf8)!)
+        parser.delegate = importer
+        parser.parse()
+
+        try #require(importer.allSamples.count == 1)
+
+        // swiftlint:disable:next force_cast
+        let sample = importer.allSamples[0] as! HKCategorySample
+        let metadata = sample.metadata!
+
+        #expect(metadata["HKMetadataKeyAppleFitnessPlusSession"] as? Int == 1)
+        #expect(metadata["HKMetadataKeyAppleFitnessPlusCatalogIdentifier"] as? String == "6778546961")
+        #expect(metadata[HKMetadataKeyDeviceSerialNumber] as? String == "1234567890")
+        #expect(metadata[HKMetadataKeyExternalUUID] as? String == "987654")
+    }
+
+    @Test func workout_with_nested_records_and_child_metadata_preserves_workout() async throws {
+        let xmlString = """
+<?xml version="1.0" encoding="UTF-8"?>
+<HealthData locale="en_US">
+ <Record type="HKQuantityTypeIdentifierBodyMass" sourceName="Testing" unit="kg" creationDate="2024-12-23 06:00:00 -0600" startDate="2024-12-23 06:00:00 -0600" endDate="2024-12-23 06:00:00 -0600" value="70"/>
+ <Workout workoutActivityType="HKWorkoutActivityTypeWalking" duration="30" durationUnit="min" sourceName="Testing" creationDate="2024-12-23 07:09:37 -0600" startDate="2024-12-23 06:38:53 -0600" endDate="2024-12-23 07:08:53 -0600">
+  <MetadataEntry key="HKIndoorWorkout" value="0"/>
+  <WorkoutEvent type="HKWorkoutEventTypeLap" date="2024-12-23 06:50:00 -0600">
+   <MetadataEntry key="HKLapLength" value="400 m"/>
+  </WorkoutEvent>
+  <WorkoutRoute sourceName="Testing" startDate="2024-12-23 06:38:53 -0600" endDate="2024-12-23 07:08:53 -0600">
+   <MetadataEntry key="HKMetadataKeyExternalUUID" value="route-123"/>
+  </WorkoutRoute>
+  <Record type="HKQuantityTypeIdentifierBodyMass" sourceName="Testing" unit="kg" creationDate="2024-12-23 07:09:37 -0600" startDate="2024-12-23 06:38:53 -0600" endDate="2024-12-23 07:08:53 -0600" value="71">
+   <MetadataEntry key="HKFoodBrandName" value="Should be ignored"/>
+  </Record>
+ </Workout>
+</HealthData>
+"""
+        let importer = Importer()
+        let bodyMassType = HKQuantityType.quantityType(forIdentifier: .bodyMass)!
+        importer.authorizedTypes = [.workoutType(): true, bodyMassType: true]
+
+        let parser = XMLParser(data: xmlString.data(using: .utf8)!)
+        parser.delegate = importer
+        parser.parse()
+
+        // Should import the top-level Record and the Workout, skipping the nested Record inside Workout.
+        try #require(importer.allSamples.count == 2)
+
+        // swiftlint:disable:next force_cast
+        let workout = importer.allSamples[1] as! HKWorkout
+        #expect(workout.workoutActivityType == .walking)
+        #expect(workout.duration == 1800)
+        #expect(workout.metadata?[HKMetadataKeyIndoorWorkout] as? Int == 0)
+        #expect(workout.metadata?[HKMetadataKeyLapLength] == nil)
+        #expect(workout.metadata?[HKMetadataKeyExternalUUID] == nil)
+        #expect(workout.metadata?["HKFoodBrandName"] == nil)
+    }
+
+    @Test func save_record_with_nil_unit_does_not_crash() async throws {
+        let importer = Importer()
+        let emptyRecord = HealthRecord()
+        var didFail = false
+
+        importer.saveRecord(item: emptyRecord, withSuccess: {}, failure: {
+            didFail = true
+        })
+
+        #expect(didFail)
+        #expect(importer.allSamples.isEmpty)
+    }
 }
