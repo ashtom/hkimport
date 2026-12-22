@@ -69,7 +69,7 @@ class Importer: NSObject, XMLParserDelegate {
     var allSamples: [HKSample] = []
     var authorizedTypes: [HKSampleType: Bool] = [:]
     var readCount = 0
-    var insideCorrelation = false
+    var elementStack: [String] = []
     var currentRecord: HealthRecord = HealthRecord.init()
     var readCounterLabel: UILabel?
     var writeCounterLabel: UILabel?
@@ -95,42 +95,49 @@ class Importer: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String]) {
-        if elementName == "Correlation" {
-            insideCorrelation = true
-            return
-        }
+        let parentElement = elementStack.last
+        let isInsideContainer = elementStack.contains("Correlation") || elementStack.contains("Workout")
+        defer { elementStack.append(elementName) }
+
         if elementName == "Record" {
-            guard !insideCorrelation else { return }
+            guard !isInsideContainer else { return }
             parseRecordFromAttributes(attributeDict)
         } else if elementName == "MetadataEntry" {
-            guard !insideCorrelation else { return }
+            let ancestors = elementStack.dropLast()
+            let isDirectChildOfRecordOrWorkout = (parentElement == "Record" || parentElement == "Workout") &&
+                !ancestors.contains("Correlation") &&
+                !ancestors.contains("Workout")
+            guard isDirectChildOfRecordOrWorkout else { return }
             parseMetaDataFromAttributes(attributeDict)
         } else if elementName == "Workout" {
+            guard !isInsideContainer else { return }
             parseWorkoutFromAttributes(attributeDict)
         } else if elementName == "WorkoutStatistics" {
+            guard parentElement == "Workout" else { return }
             parseWorkoutStatisticsFromAttributes(attributeDict)
-        } else {
-            return
         }
     }
 
     fileprivate func parseRecordFromAttributes(_ attributeDict: [String: String]) {
-        currentRecord.type = attributeDict["type"]!
+        currentRecord.type = attributeDict["type"] ?? ""
         currentRecord.value = Importer.parseRecordValue(attributeDict["value"], type: attributeDict["type"])
         currentRecord.unit = attributeDict["unit"] ?? ""
         currentRecord.sourceName = attributeDict["sourceName"] ?? ""
         currentRecord.sourceVersion = attributeDict["sourceVersion"]
         currentRecord.deviceString = attributeDict["device"]
-        if let date = dateFormatter.date(from: attributeDict["startDate"]!) {
+        if let startDateString = attributeDict["startDate"],
+           let date = dateFormatter.date(from: startDateString) {
             currentRecord.startDate = date
         }
-        if let date = dateFormatter.date(from: attributeDict["endDate"]!) {
+        if let endDateString = attributeDict["endDate"],
+           let date = dateFormatter.date(from: endDateString) {
             currentRecord.endDate = date
         }
-        if currentRecord.startDate >  currentRecord.endDate {
+        if currentRecord.startDate > currentRecord.endDate {
             currentRecord.startDate = currentRecord.endDate
         }
-        if let date = dateFormatter.date(from: attributeDict["creationDate"]!) {
+        if let creationDateString = attributeDict["creationDate"],
+           let date = dateFormatter.date(from: creationDateString) {
             currentRecord.creationDate = date
         }
     }
@@ -165,6 +172,27 @@ class Importer: NSObject, XMLParserDelegate {
         }
     }
 
+    private static let stringMetadataKeys: Set<String> = {
+        var keys: Set<String> = [
+            HKMetadataKeyDeviceSerialNumber,
+            HKMetadataKeyFoodType,
+            HKMetadataKeyUDIDeviceIdentifier,
+            HKMetadataKeyUDIProductionIdentifier,
+            HKMetadataKeyDigitalSignature,
+            HKMetadataKeyExternalUUID,
+            HKMetadataKeyTimeZone,
+            HKMetadataKeyDeviceName,
+            HKMetadataKeyDeviceManufacturerName,
+            HKMetadataKeyWorkoutBrandName,
+            HKMetadataKeyGlassesPrescriptionDescription,
+            "HKMetadataKeyAppleFitnessPlusCatalogIdentifier"
+        ]
+        if #available(iOS 18.2, *) {
+            keys.insert(HKMetadataKeyAppleFitnessPlusCatalogIdentifier)
+        }
+        return keys
+    }()
+
     fileprivate func parseMetaDataFromAttributes(_ attributeDict: [String: String]) {
         guard let key = attributeDict["key"] else { return }
         guard let attributeValue = attributeDict["value"] else { return }
@@ -172,17 +200,21 @@ class Importer: NSObject, XMLParserDelegate {
         if key == HKMetadataKeySyncIdentifier || key == HKMetadataKeySyncVersion { return }
 
         var value: Any?
-        let valueParts = attributeValue.components(separatedBy: " ")
-        if valueParts.count == 2,
-           let num = numberFormatter.number(from: valueParts.first!),
-           let unit = try? ExceptionCatcher.catch(callback: { HKUnit(from: valueParts.last!) }) {
-            value = HKQuantity(unit: unit, doubleValue: num.doubleValue)
-        } else if let date = dateFormatter.date(from: attributeValue) {
-            value = date
-        } else if let number = numberFormatter.number(from: attributeValue) {
-            value = number.intValue == Int(number.doubleValue) ? number.intValue : number.doubleValue
-        } else {
+        if Importer.stringMetadataKeys.contains(key) {
             value = attributeValue
+        } else {
+            let valueParts = attributeValue.components(separatedBy: " ")
+            if valueParts.count == 2,
+               let num = numberFormatter.number(from: valueParts.first!),
+               let unit = try? ExceptionCatcher.catch(callback: { HKUnit(from: valueParts.last!) }) {
+                value = HKQuantity(unit: unit, doubleValue: num.doubleValue)
+            } else if let date = dateFormatter.date(from: attributeValue) {
+                value = date
+            } else if let number = numberFormatter.number(from: attributeValue) {
+                value = number.intValue == Int(number.doubleValue) ? number.intValue : number.doubleValue
+            } else {
+                value = attributeValue
+            }
         }
 
         if currentRecord.metadata == nil {
@@ -237,11 +269,12 @@ class Importer: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        if elementName == "Correlation" {
-            insideCorrelation = false
-            return
+        if elementStack.last == elementName {
+            elementStack.removeLast()
         }
-        if insideCorrelation { return }
+        let isInsideContainer = elementStack.contains("Correlation") || elementStack.contains("Workout")
+        guard !isInsideContainer else { return }
+
         if elementName == "Record" || elementName == "Workout" {
             readCount += 1
             if Constants.loggingEnabled {
@@ -300,18 +333,20 @@ class Importer: NSObject, XMLParserDelegate {
             metadata?["HKImportOriginalDeviceString"] = deviceString
         }
 
-        let unit = HKUnit.init(from: item.unit!)
-        let quantity = HKQuantity(unit: unit, doubleValue: item.value)
         var hkSample: HKSample?
         if let type = HKQuantityType.quantityType(forIdentifier: HKQuantityTypeIdentifier(rawValue: item.type)) {
-            hkSample = HKQuantitySample.init(
-                type: type,
-                quantity: quantity,
-                start: item.startDate,
-                end: item.endDate,
-                device: device,
-                metadata: metadata
-            )
+            if let unitString = item.unit {
+                let unit = HKUnit.init(from: unitString)
+                let quantity = HKQuantity(unit: unit, doubleValue: item.value)
+                hkSample = HKQuantitySample.init(
+                    type: type,
+                    quantity: quantity,
+                    start: item.startDate,
+                    end: item.endDate,
+                    device: device,
+                    metadata: metadata
+                )
+            }
         } else if let type = HKCategoryType.categoryType(forIdentifier: HKCategoryTypeIdentifier(rawValue: item.type)) {
             hkSample = HKCategorySample.init(
                 type: type,
@@ -324,12 +359,18 @@ class Importer: NSObject, XMLParserDelegate {
         } else if item.type == HKObjectType.workoutType().identifier {
             let totalEnergyBurned = item.totalEnergyBurnedUnit == "" ? nil : HKQuantity(unit: HKUnit.init(from: item.totalEnergyBurnedUnit), doubleValue: item.totalEnergyBurned)
             let totalDistance = item.totalDistanceUnit == "" ? nil : HKQuantity(unit: HKUnit.init(from: item.totalDistanceUnit), doubleValue: item.totalDistance)
+            let workoutDuration: TimeInterval
+            if let unitString = item.unit, !unitString.isEmpty {
+                workoutDuration = HKQuantity(unit: HKUnit.init(from: unitString), doubleValue: item.value).doubleValue(for: HKUnit.second())
+            } else {
+                workoutDuration = duration
+            }
 
             hkSample = HKWorkout.init(
                 activityType: item.activityType ?? HKWorkoutActivityType(rawValue: 0)!,
                 start: item.startDate,
                 end: item.endDate,
-                duration: HKQuantity(unit: HKUnit.init(from: item.unit!), doubleValue: item.value).doubleValue(for: HKUnit.second()),
+                duration: workoutDuration,
                 totalEnergyBurned: totalEnergyBurned,
                 totalDistance: totalDistance,
                 device: device,
